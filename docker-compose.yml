@@ -17,14 +17,14 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
-    ports:
-      # SECURITY: bound to 127.0.0.1 so the database is reachable only from
-      # the server itself, never from the internet.  (Docker ignores the ufw
-      # firewall for published ports, so "5432:5432" was open to everyone.)
-      # The api/migrate containers are unaffected — they use the internal
-      # Docker network (host "postgres").  For a desktop DB client, use an
-      # SSH tunnel:  ssh -L 5432:127.0.0.1:5432 root@165.22.247.235
-      - "127.0.0.1:5432:5432"
+    # SECURITY: the database port is deliberately NOT published to the host.
+    # (Docker ignores the ufw firewall for published ports, so the old
+    # "5432:5432" line would have opened the database to the internet; on the
+    # server it had already been commented out by hand.)
+    # The api and migrate containers are unaffected: they reach the database
+    # over the internal Docker network as host "postgres".
+    # For a one-off SQL session, use:
+    #   docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
     volumes:
       - pgdata:/home/postgres/pgdata
     healthcheck:
@@ -63,6 +63,11 @@ services:
       DEVELOPMENT_MODE: "true"
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
+      # Separate Telegram groups for machine start/stop and pressure alerts
+      # (read by services/alert_scheduler.py).  These two lines existed only
+      # on the server until Dec 2026; now they are in git too.
+      TELEGRAM_MACHINE_STATE_CHAT_ID: ${TELEGRAM_MACHINE_STATE_CHAT_ID}
+      TELEGRAM_PRESSURE_CHAT_ID: ${TELEGRAM_PRESSURE_CHAT_ID}
     ports:
       - "8001:8000"             # matches your server, so it's localhost:8001/docs
     volumes:
