@@ -69,7 +69,13 @@ services:
       TELEGRAM_MACHINE_STATE_CHAT_ID: ${TELEGRAM_MACHINE_STATE_CHAT_ID}
       TELEGRAM_PRESSURE_CHAT_ID: ${TELEGRAM_PRESSURE_CHAT_ID}
     ports:
-      - "8001:8000"             # matches your server, so it's localhost:8001/docs
+      # SECURITY (Dec 2026): reachable only from the machine itself.  Everyone
+      # else — the dashboard AND the Pi gateway — goes through nginx on port 80
+      # at /api/ (the Pi's api_base_url is http://165.22.247.235/api).
+      # On a laptop running `docker compose up`, Swagger is still at
+      # http://localhost:8001/docs.  On the server, use an SSH tunnel:
+      #   ssh -L 8001:127.0.0.1:8001 root@165.22.247.235
+      - "127.0.0.1:8001:8000"
     volumes:
       - .:/app:ro               # read-only; no --reload in production
     depends_on:

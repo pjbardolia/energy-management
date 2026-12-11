@@ -47,7 +47,7 @@ nano config.json
 
 Fill in:
 - `api_username` and `api_password` — the account credentials for the cloud API
-- `api_base_url` — the server address (default: `http://165.22.247.235:8001`)
+- `api_base_url` — the server address: `http://165.22.247.235/api` (through nginx; port 8001 is closed to the internet since Dec 2026)
 - `component_instance_id` — the DB ID of the CHF100A component instance
 - `company_id` — the DB ID of the company (tenant)
 - `tag_map` — maps register names to `tag_definition_id` values in the DB

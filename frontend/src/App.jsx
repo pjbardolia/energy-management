@@ -22,7 +22,7 @@ const C = {
   amber:    "#D97706",   // stale tile footer and fleet banner
 };
 const POLL_MS  = 10_000;
-// In dev the Vite proxy forwards /api → http://165.22.247.235:8001 (strips /api prefix).
+// In dev the Vite proxy forwards /api → http://165.22.247.235/api (nginx strips the /api prefix).
 // In production the built bundle talks directly to the API server.
 const API_BASE = "/api";
 

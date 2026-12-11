@@ -38,7 +38,7 @@ if not os.getenv("ALLOW_DESTRUCTIVE_TESTS"):
 # Guard C — configurable target URL.
 # Inside the api container, uvicorn is at port 8000.
 # From a Mac terminal against the live server:
-#   TEST_API_URL=http://165.22.247.235:8001
+#   TEST_API_URL=http://165.22.247.235/api   (port 8001 is closed to the internet since Dec 2026)
 BASE_URL = os.getenv("TEST_API_URL", "http://localhost:8000")
 
 # Guard B credentials — both must be set or the script exits here, before any
