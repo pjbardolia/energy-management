@@ -8,7 +8,12 @@ GET /runtime/machines/{machine_id}/range — one machine, date range
 Operational day: 09:00 IST → 09:00 IST next day = 03:30 UTC → 03:30 UTC next day
 Shift:  Day   09:00–21:00 IST (03:30–15:30 UTC)
         Night 21:00–09:00 IST (15:30–03:30 UTC)
-Runtime = readings where frequency (tag_id=6) > 0, converted to minutes.
+Runtime = time covered by readings where frequency (tag_id=6) > 0.
+          Each reading counts for the real time until the next reading of the
+          same drive, capped at 120 s (see services/reading_time.py).
+          Until Dec 2026 every reading counted as a fixed 23 s, which
+          under-reported once the gateway's polling round grew to ~42 s.
+Sampled = time covered by all frequency readings (= minutes with data).
 """
 
 import logging
@@ -20,6 +25,8 @@ from sqlalchemy import text
 
 from database import get_db
 from auth import get_current_user          # auth.py, not security.py
+# Real time per reading (replaces the old fixed 23 s per reading)
+from services.reading_time import MAX_GAP_SEC, READING_SECONDS_SQL, window_end_utc
 from schemas.runtime import (
     ShiftRuntimeResponse,
     FleetRangeResponse,
@@ -36,7 +43,8 @@ FREQUENCY_TAG_ID  = 6      # tag_definition_id for 'frequency' (Hz)
 IST_OFFSET        = timedelta(hours=5, minutes=30)
 DAY_SHIFT_START_H = 9      # 09:00 IST
 DAY_SHIFT_END_H   = 21     # 21:00 IST
-APPROX_POLL_SEC   = 23     # approximate seconds between readings
+# (APPROX_POLL_SEC = 23 was removed in Dec 2026: the time per reading is now
+#  measured from the timestamps — see services/reading_time.py.)
 
 
 # ---------------------------------------------------------------------------
@@ -150,26 +158,31 @@ def get_fleet_current_shift_runtime(
     shift_start_ist_label = "09:00" if shift_name == "day" else "21:00"
     shift_end_ist_label   = "21:00" if shift_name == "day" else "09:00"
 
-    sql = text("""
+    # Step 1 (CTE "readings"): every frequency reading in this shift, with the
+    #         number of seconds it stands for (READING_SECONDS_SQL).
+    # Step 2: running minutes = seconds of readings with frequency > 0;
+    #         sampled minutes = seconds of all readings (= time with data).
+    #         LEFT JOIN keeps machines with no readings (they get 0).
+    sql = text(f"""
+        WITH readings AS (
+            SELECT
+                td.component_instance_id,
+                td.value_num,
+                {READING_SECONDS_SQL} AS secs
+            FROM telemetry_data td
+            WHERE td.tag_definition_id = :freq_tag
+              AND td.company_id        = :company_id
+              AND td.timestamp        >= :shift_start
+              AND td.timestamp         < :shift_end
+        )
         SELECT
             m.id   AS machine_id,
             m.name AS machine_name,
-            COALESCE(
-                COUNT(td.id) FILTER (WHERE td.value_num > 0) * :poll_sec / 60.0,
-                0
-            )      AS runtime_minutes,
-            COALESCE(
-                COUNT(td.id) * :poll_sec / 60.0,
-                0
-            )      AS sampled_minutes
+            COALESCE(SUM(r.secs) FILTER (WHERE r.value_num > 0), 0) / 60.0 AS runtime_minutes,
+            COALESCE(SUM(r.secs), 0) / 60.0                                AS sampled_minutes
         FROM machine m
         JOIN machine_component_instance ci ON ci.machine_id = m.id
-        LEFT JOIN telemetry_data td
-               ON td.component_instance_id = ci.id
-              AND td.tag_definition_id     = :freq_tag
-              AND td.timestamp            >= :shift_start
-              AND td.timestamp             < :shift_end
-              AND td.company_id            = :company_id
+        LEFT JOIN readings r               ON r.component_instance_id = ci.id
         WHERE m.company_id = :company_id
         GROUP BY m.id, m.name
         ORDER BY m.name
@@ -180,7 +193,9 @@ def get_fleet_current_shift_runtime(
         "freq_tag":    FREQUENCY_TAG_ID,
         "shift_start": shift_start,
         "shift_end":   shift_end,
-        "poll_sec":    APPROX_POLL_SEC,
+        # newest reading counts until "now" (shift not finished yet), capped
+        "window_end":  window_end_utc(shift_end),
+        "max_gap":     MAX_GAP_SEC,
     }).mappings().fetchall()
 
     result = []
@@ -235,23 +250,34 @@ def get_fleet_runtime_range(
     from_utc, _  = _op_day_bounds_utc(from_d)
     _, to_utc    = _op_day_bounds_utc(to_d)   # end of to_date operational day
 
-    # Shift timestamps by -3h30m into UTC day buckets, then shift back.
-    # This aligns the 1-day bucket boundary to 03:30 UTC = 09:00 IST.
-    sql = text("""
+    # Step 1 (CTE "readings"): every frequency reading in the range, with the
+    #         seconds it stands for.  The window runs over the WHOLE range, so
+    #         the last reading before 09:00 IST still sees the next reading.
+    # Step 2: shift timestamps by -3h30m into UTC day buckets, then shift
+    #         back, so each bucket boundary is 03:30 UTC = 09:00 IST.
+    sql = text(f"""
+        WITH readings AS (
+            SELECT
+                td.component_instance_id,
+                td.timestamp,
+                td.value_num,
+                {READING_SECONDS_SQL} AS secs
+            FROM telemetry_data td
+            WHERE td.tag_definition_id  = :freq_tag
+              AND td.company_id         = :company_id
+              AND td.timestamp         >= :from_utc
+              AND td.timestamp          < :to_utc
+        )
         SELECT
             m.id   AS machine_id,
             m.name AS machine_name,
-            time_bucket('1 day', td.timestamp - INTERVAL '3 hours 30 minutes')
-                + INTERVAL '3 hours 30 minutes'                          AS operational_day,
-            COUNT(*) FILTER (WHERE td.value_num > 0) * :poll_sec / 60.0 AS runtime_minutes,
-            COUNT(*) * :poll_sec / 60.0                                  AS sampled_minutes
-        FROM telemetry_data td
-        JOIN machine_component_instance ci ON ci.id = td.component_instance_id
+            time_bucket('1 day', r.timestamp - INTERVAL '3 hours 30 minutes')
+                + INTERVAL '3 hours 30 minutes'                           AS operational_day,
+            COALESCE(SUM(r.secs) FILTER (WHERE r.value_num > 0), 0) / 60.0 AS runtime_minutes,
+            COALESCE(SUM(r.secs), 0) / 60.0                                AS sampled_minutes
+        FROM readings r
+        JOIN machine_component_instance ci ON ci.id = r.component_instance_id
         JOIN machine m                     ON m.id  = ci.machine_id
-        WHERE td.tag_definition_id  = :freq_tag
-          AND td.company_id         = :company_id
-          AND td.timestamp         >= :from_utc
-          AND td.timestamp          < :to_utc
         GROUP BY m.id, m.name, operational_day
         ORDER BY operational_day, m.name
     """)
@@ -261,7 +287,8 @@ def get_fleet_runtime_range(
         "freq_tag":   FREQUENCY_TAG_ID,
         "from_utc":   from_utc,
         "to_utc":     to_utc,
-        "poll_sec":   APPROX_POLL_SEC,
+        "window_end": window_end_utc(to_utc),
+        "max_gap":    MAX_GAP_SEC,
     }).mappings().fetchall()
 
     daily_rows: list[DailyRuntimeRow] = []
@@ -338,19 +365,27 @@ def get_machine_runtime_range(
     from_utc, _ = _op_day_bounds_utc(from_d)
     _, to_utc   = _op_day_bounds_utc(to_d)
 
-    sql = text("""
+    # Same two steps as /fleet/range, restricted to this machine's components.
+    sql = text(f"""
+        WITH readings AS (
+            SELECT
+                td.timestamp,
+                td.value_num,
+                {READING_SECONDS_SQL} AS secs
+            FROM telemetry_data td
+            JOIN machine_component_instance ci ON ci.id = td.component_instance_id
+            WHERE td.tag_definition_id  = :freq_tag
+              AND td.company_id         = :company_id
+              AND ci.machine_id         = :machine_id
+              AND td.timestamp         >= :from_utc
+              AND td.timestamp          < :to_utc
+        )
         SELECT
-            time_bucket('1 day', td.timestamp - INTERVAL '3 hours 30 minutes')
-                + INTERVAL '3 hours 30 minutes'                          AS operational_day,
-            COUNT(*) FILTER (WHERE td.value_num > 0) * :poll_sec / 60.0 AS runtime_minutes,
-            COUNT(*) * :poll_sec / 60.0                                  AS sampled_minutes
-        FROM telemetry_data td
-        JOIN machine_component_instance ci ON ci.id = td.component_instance_id
-        WHERE td.tag_definition_id  = :freq_tag
-          AND td.company_id         = :company_id
-          AND ci.machine_id         = :machine_id
-          AND td.timestamp         >= :from_utc
-          AND td.timestamp          < :to_utc
+            time_bucket('1 day', r.timestamp - INTERVAL '3 hours 30 minutes')
+                + INTERVAL '3 hours 30 minutes'                           AS operational_day,
+            COALESCE(SUM(r.secs) FILTER (WHERE r.value_num > 0), 0) / 60.0 AS runtime_minutes,
+            COALESCE(SUM(r.secs), 0) / 60.0                                AS sampled_minutes
+        FROM readings r
         GROUP BY operational_day
         ORDER BY operational_day
     """)
@@ -361,7 +396,8 @@ def get_machine_runtime_range(
         "machine_id": machine_id,
         "from_utc":   from_utc,
         "to_utc":     to_utc,
-        "poll_sec":   APPROX_POLL_SEC,
+        "window_end": window_end_utc(to_utc),
+        "max_gap":    MAX_GAP_SEC,
     }).mappings().fetchall()
 
     machine_name = machine["name"]

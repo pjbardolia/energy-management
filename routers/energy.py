@@ -7,7 +7,11 @@ GET /energy/machines/{id}/range     — kWh for one machine over date range
 
 Power tag: tag_definition_id = 7 (Output Power in kW) — hard contract.
 Operational day: 09:00 IST → 09:00 IST (03:30 UTC → 03:30 UTC).
-kWh = SUM(power_kW) × POLL_INTERVAL_SEC / 3600
+kWh = Σ (power_kW × seconds the reading stands for) / 3600
+      — each reading counts for the real time until the next reading of the
+        same drive, capped at 120 s (see services/reading_time.py).
+      Until Dec 2026 this was Σ power_kW × 23 s / 3600, which under-reported
+      once the gateway's polling round grew to ~42 s.
 Electricity tariff: ₹9 per kWh (SSPPL Surat industrial rate).
 """
 
@@ -20,6 +24,8 @@ from sqlalchemy import text
 
 from database import get_db
 from auth import get_current_user          # auth.py, not security.py
+# Real time per reading (replaces the old fixed 23 s per reading)
+from services.reading_time import MAX_GAP_SEC, READING_SECONDS_SQL, window_end_utc
 from schemas.energy import (
     ShiftEnergyResponse,
     DailyEnergyRow,
@@ -33,7 +39,8 @@ router = APIRouter(prefix="/energy", tags=["energy"])
 
 # Hard contracts — do not change
 POWER_TAG_ID       = 7        # Output Power in kW — verified 2026-07-16
-POLL_INTERVAL_SEC  = 23       # approximate seconds between readings
+# (POLL_INTERVAL_SEC = 23 was removed in Dec 2026: the time per reading is now
+#  measured from the timestamps — see services/reading_time.py.)
 TARIFF_PER_KWH_INR = 9.0     # ₹9 per kWh — SSPPL Surat industrial rate
 IST_OFFSET         = timedelta(hours=5, minutes=30)
 DAY_SHIFT_START_H  = 9        # 09:00 IST
@@ -128,23 +135,31 @@ def get_fleet_current_shift_energy(
     shift_start_ist = "09:00" if shift_name == "day" else "21:00"
     shift_end_ist   = "21:00" if shift_name == "day" else "09:00"
 
-    # kWh = SUM(power_kW readings) × poll_interval_sec / 3600
-    sql = text("""
+    # kWh = Σ (power_kW × seconds each reading stands for) / 3600
+    #
+    # Step 1 (CTE "readings"): every power reading in this shift, with the
+    #         number of seconds it stands for (READING_SECONDS_SQL).
+    # Step 2: LEFT JOIN from machine → component → readings, so every machine
+    #         still appears (with 0 kWh) even when it has no readings.
+    sql = text(f"""
+        WITH readings AS (
+            SELECT
+                td.component_instance_id,
+                td.value_num,
+                {READING_SECONDS_SQL} AS secs
+            FROM telemetry_data td
+            WHERE td.tag_definition_id = :power_tag
+              AND td.company_id        = :company_id
+              AND td.timestamp        >= :shift_start
+              AND td.timestamp         < :shift_end
+        )
         SELECT
             m.id   AS machine_id,
             m.name AS machine_name,
-            COALESCE(
-                SUM(td.value_num) * :poll_sec / 3600.0,
-                0
-            )      AS kwh_consumed
+            COALESCE(SUM(r.value_num * r.secs), 0) / 3600.0 AS kwh_consumed
         FROM machine m
         JOIN machine_component_instance ci ON ci.machine_id = m.id
-        LEFT JOIN telemetry_data td
-               ON td.component_instance_id = ci.id
-              AND td.tag_definition_id     = :power_tag
-              AND td.timestamp            >= :shift_start
-              AND td.timestamp             < :shift_end
-              AND td.company_id            = :company_id
+        LEFT JOIN readings r               ON r.component_instance_id = ci.id
         WHERE m.company_id = :company_id
         GROUP BY m.id, m.name
         ORDER BY m.name
@@ -155,7 +170,9 @@ def get_fleet_current_shift_energy(
         "power_tag":   POWER_TAG_ID,
         "shift_start": shift_start,
         "shift_end":   shift_end,
-        "poll_sec":    POLL_INTERVAL_SEC,
+        # newest reading counts until "now" (shift not finished yet), capped
+        "window_end":  window_end_utc(shift_end),
+        "max_gap":     MAX_GAP_SEC,
     }).mappings().fetchall()
 
     return [
@@ -204,22 +221,34 @@ def get_fleet_energy_range(
     from_utc, _ = _op_day_bounds_utc(from_d)
     _, to_utc   = _op_day_bounds_utc(to_d)
 
-    # Shift timestamps by -3h30m before bucketing so the daily boundary
-    # aligns to 03:30 UTC = 09:00 IST (operational day start).
-    sql = text("""
+    # Step 1 (CTE "readings"): every power reading in the range, with the
+    #         seconds it stands for.  The window runs over the WHOLE range, so
+    #         the last reading before 09:00 IST still sees the next reading.
+    # Step 2: bucket into operational days.  Timestamps are shifted by
+    #         -3h30m before bucketing so the daily boundary aligns to
+    #         03:30 UTC = 09:00 IST (operational day start).
+    sql = text(f"""
+        WITH readings AS (
+            SELECT
+                td.component_instance_id,
+                td.timestamp,
+                td.value_num,
+                {READING_SECONDS_SQL} AS secs
+            FROM telemetry_data td
+            WHERE td.tag_definition_id  = :power_tag
+              AND td.company_id         = :company_id
+              AND td.timestamp         >= :from_utc
+              AND td.timestamp          < :to_utc
+        )
         SELECT
             m.id   AS machine_id,
             m.name AS machine_name,
-            time_bucket('1 day', td.timestamp - INTERVAL '3 hours 30 minutes')
+            time_bucket('1 day', r.timestamp - INTERVAL '3 hours 30 minutes')
                 + INTERVAL '3 hours 30 minutes'                           AS operational_day,
-            SUM(td.value_num) * :poll_sec / 3600.0                        AS kwh_consumed
-        FROM telemetry_data td
-        JOIN machine_component_instance ci ON ci.id = td.component_instance_id
+            COALESCE(SUM(r.value_num * r.secs), 0) / 3600.0               AS kwh_consumed
+        FROM readings r
+        JOIN machine_component_instance ci ON ci.id = r.component_instance_id
         JOIN machine m                     ON m.id  = ci.machine_id
-        WHERE td.tag_definition_id  = :power_tag
-          AND td.company_id         = :company_id
-          AND td.timestamp         >= :from_utc
-          AND td.timestamp          < :to_utc
         GROUP BY m.id, m.name, operational_day
         ORDER BY operational_day, m.name
     """)
@@ -229,7 +258,8 @@ def get_fleet_energy_range(
         "power_tag":  POWER_TAG_ID,
         "from_utc":   from_utc,
         "to_utc":     to_utc,
-        "poll_sec":   POLL_INTERVAL_SEC,
+        "window_end": window_end_utc(to_utc),
+        "max_gap":    MAX_GAP_SEC,
     }).mappings().fetchall()
 
     daily_rows: list[DailyEnergyRow] = []
@@ -302,18 +332,26 @@ def get_machine_energy_range(
     from_utc, _ = _op_day_bounds_utc(from_d)
     _, to_utc   = _op_day_bounds_utc(to_d)
 
-    sql = text("""
+    # Same two steps as /fleet/range, restricted to this machine's components.
+    sql = text(f"""
+        WITH readings AS (
+            SELECT
+                td.timestamp,
+                td.value_num,
+                {READING_SECONDS_SQL} AS secs
+            FROM telemetry_data td
+            JOIN machine_component_instance ci ON ci.id = td.component_instance_id
+            WHERE td.tag_definition_id  = :power_tag
+              AND td.company_id         = :company_id
+              AND ci.machine_id         = :machine_id
+              AND td.timestamp         >= :from_utc
+              AND td.timestamp          < :to_utc
+        )
         SELECT
-            time_bucket('1 day', td.timestamp - INTERVAL '3 hours 30 minutes')
+            time_bucket('1 day', r.timestamp - INTERVAL '3 hours 30 minutes')
                 + INTERVAL '3 hours 30 minutes'                           AS operational_day,
-            SUM(td.value_num) * :poll_sec / 3600.0                        AS kwh_consumed
-        FROM telemetry_data td
-        JOIN machine_component_instance ci ON ci.id = td.component_instance_id
-        WHERE td.tag_definition_id  = :power_tag
-          AND td.company_id         = :company_id
-          AND ci.machine_id         = :machine_id
-          AND td.timestamp         >= :from_utc
-          AND td.timestamp          < :to_utc
+            COALESCE(SUM(r.value_num * r.secs), 0) / 3600.0               AS kwh_consumed
+        FROM readings r
         GROUP BY operational_day
         ORDER BY operational_day
     """)
@@ -324,7 +362,8 @@ def get_machine_energy_range(
         "machine_id": machine_id,
         "from_utc":   from_utc,
         "to_utc":     to_utc,
-        "poll_sec":   POLL_INTERVAL_SEC,
+        "window_end": window_end_utc(to_utc),
+        "max_gap":    MAX_GAP_SEC,
     }).mappings().fetchall()
 
     daily_rows: list[DailyEnergyRow] = []
