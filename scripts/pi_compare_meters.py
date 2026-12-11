@@ -154,6 +154,9 @@ def compare(client, args, fc: int, ranges):
         args.ref_name, len(ref), args.test_name, len(test)))
     if not ref and not test:
         print("Nothing readable in these ranges on either meter.")
+        print("(A block is only read if EVERY register in it exists.  If the meter")
+        print(" has only a few scattered registers, run again with --block 2.)")
+        print("\n(%d reads in %.0f s)" % (stats["reads"], time.time() - t0))
         return
 
     differing = sorted(a for a in set(ref) & set(test) if ref[a] != test[a])
