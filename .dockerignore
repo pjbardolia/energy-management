@@ -1,0 +1,31 @@
+# Files Docker must NOT copy into the server image (see Dockerfile).
+# Smaller image, faster builds, and no secrets baked into images.
+
+# Secrets — passwords and tokens come from the environment, never the image
+.env
+*.env
+gateway/config.json
+
+# Version control and editor/OS clutter
+.git
+.gitignore
+.DS_Store
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+**/__pycache__/
+*.pyc
+
+# Not used by the API or migrations:
+#   frontend/ — nginx serves frontend/dist straight from the server folder
+#   docs/     — documentation
+#   gateway runtime files — they live on the Pi
+frontend/
+docs/
+gateway/outbox.db
+gateway/*.log*
+
+# Archives / dumps
+*.tar.gz
