@@ -161,8 +161,35 @@ def get_companies(
 # User / auth endpoints
 # ---------------------------------------------------------------------------
 
+# Roles that are allowed to create new accounts.  Compared in lower case.
+ADMIN_ROLES = {"admin"}
+
+
 @app.post("/users", response_model=UserResponse, status_code=201)
-def create_user(user: UserCreate, db: Session = Depends(get_db)):
+def create_user(
+    user: UserCreate,
+    db: Session = Depends(get_db),
+    # SECURITY FIX (Dec 2026): this endpoint used to need no login at all, so
+    # anyone on the internet could create an account — even an admin of any
+    # company — and then read or change that company's data.
+    # Now the caller must be logged in (valid JWT) ...
+    current_user: dict = Depends(get_current_user),
+):
+    # ... and must be an admin ...
+    if (current_user.get("role") or "").lower() not in ADMIN_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail="Only an admin can create users.",
+        )
+
+    # ... and can only create users inside their own company (tenant isolation:
+    # an admin of company A must never be able to add a user to company B).
+    if user.company_id != current_user["company_id"]:
+        raise HTTPException(
+            status_code=403,
+            detail="You can only create users in your own company.",
+        )
+
     hashed_password = pwd_context.hash(user.password)
 
     db_user = User(

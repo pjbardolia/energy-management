@@ -1,7 +1,10 @@
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, declarative_base
 
-#DATABASE_URL = "postgresql://admin:Pruthvi%402026%21iot@postgres:5432/iot_platform"
+# The connection string (including the password) comes ONLY from the
+# DATABASE_URL environment variable, which docker-compose.yml builds from the
+# server's .env file.  Never write a real password in this file: the GitHub
+# repository is public.
 
 import os
 DATABASE_URL = os.environ["DATABASE_URL"]

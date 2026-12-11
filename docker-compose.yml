@@ -1,12 +1,30 @@
+# Log size limit shared by every service (YAML anchor, reused below).
+# Without it Docker keeps every log line forever and the logs slowly fill
+# the server disk.  3 files × 10 MB = at most 30 MB of logs per container.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: timescale/timescaledb-ha:pg16
+    # Start again automatically after a crash or a server reboot.
+    restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
     ports:
-      - "5432:5432"             # optional: lets a desktop DB client connect
+      # SECURITY: bound to 127.0.0.1 so the database is reachable only from
+      # the server itself, never from the internet.  (Docker ignores the ufw
+      # firewall for published ports, so "5432:5432" was open to everyone.)
+      # The api/migrate containers are unaffected — they use the internal
+      # Docker network (host "postgres").  For a desktop DB client, use an
+      # SSH tunnel:  ssh -L 5432:127.0.0.1:5432 root@165.22.247.235
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/home/postgres/pgdata
     healthcheck:
@@ -20,6 +38,8 @@ services:
   # in production — Alembic is the single source of truth for schema changes.
   migrate:
     build: .
+    # No restart policy on purpose: migrate runs once and exits.
+    logging: *default-logging
     command: alembic upgrade head
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
@@ -30,6 +50,9 @@ services:
 
   api:
     build: .
+    # Start again automatically after a crash or a server reboot.
+    restart: unless-stopped
+    logging: *default-logging
     command: uvicorn main:app --host 0.0.0.0 --port 8000
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
@@ -52,6 +75,7 @@ services:
 
   nginx:
     image: nginx:alpine
+    logging: *default-logging
     ports:
       - "80:80"
     volumes:
