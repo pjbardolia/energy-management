@@ -94,6 +94,108 @@ log.addHandler(_file_handler)
 
 
 # ---------------------------------------------------------------------------
+# Modbus reply time limit  (added 12 Dec 2026)
+#
+# WHY: pymodbus 3.13.1 waits for a reply in a loop that only ends when a valid
+# reply arrives, or when the line has been quiet for `timeout` (1 s).  If bytes
+# keep arriving — a device talking without being asked, or electrical noise —
+# the line is never quiet, so the loop never ends.  It also re-checks the whole
+# growing buffer on every new byte, which burns CPU.  On 11–12 Dec 2026 this
+# froze the gateway on the water-meter bus (/dev/ttyUSB2): twice for 5–15
+# minutes and then for over 3 hours (process at 85 % CPU, last log line
+# "Bus /dev/ttyUSB2: Modbus connected").
+#
+# FIX: the same loop, copied from pymodbus 3.13.1, plus two limits:
+#   REPLY_DEADLINE_S — give up on a reply after this many seconds in total;
+#   REPLY_MAX_BYTES  — give up if more bytes pile up than any valid reply has.
+# Giving up raises the same TimeoutError pymodbus raises for "no reply", so the
+# normal path takes over: pymodbus retries, then read_modbus() logs
+# "Skipping — no data this cycle" and the gateway moves on to the next device.
+# The patch is only applied to the exact pymodbus version it was copied from.
+# ---------------------------------------------------------------------------
+import asyncio                                   # pymodbus uses asyncio's TimeoutError
+import pymodbus
+from pymodbus.transaction.transaction import TransactionManager
+
+REPLY_DEADLINE_S = 3.0    # a normal reply takes well under 0.5 s at 9600 baud
+REPLY_MAX_BYTES  = 1024   # the largest valid Modbus RTU reply is 256 bytes
+
+
+def _sync_get_response_with_limits(self, dev_id, tid):
+    """pymodbus 3.13.1 TransactionManager.sync_get_response + two limits."""
+    deadline = time.monotonic() + REPLY_DEADLINE_S
+    databuffer = b''
+    while True:
+        # NEW: stop waiting if the reply is taking too long or junk piles up.
+        if time.monotonic() > deadline or len(databuffer) > REPLY_MAX_BYTES:
+            log.warning(
+                "Modbus reply limit hit (slave %s, %d stray byte(s) buffered) — "
+                "treating it as no reply", dev_id, len(databuffer),
+            )
+            raise asyncio.exceptions.TimeoutError()
+
+        # Unchanged from pymodbus 3.13.1 from here on.
+        if not (data := self.sync_client.recv(None)):
+            raise asyncio.exceptions.TimeoutError()
+
+        if self.sent_buffer:
+            if data.startswith(self.sent_buffer):
+                data = data[len(self.sent_buffer):]
+                self.sent_buffer = b""
+            elif self.sent_buffer.startswith(data):
+                self.sent_buffer = self.sent_buffer[len(data):]
+                continue
+            else:
+                self.sent_buffer = b""
+            if not data:
+                continue
+
+        databuffer += data
+        used_len, pdu = self.framer.handleFrame(
+            self.trace_packet(False, databuffer), dev_id, tid
+        )
+        databuffer = databuffer[used_len:]
+        if pdu:
+            return self.trace_pdu(False, pdu)
+
+
+if pymodbus.__version__ == "3.13.1":
+    TransactionManager.sync_get_response = _sync_get_response_with_limits
+else:
+    log.warning(
+        "pymodbus %s is installed: the Modbus reply time limit was written for "
+        "3.13.1 and is NOT active.  A chattering bus could freeze the gateway "
+        "(the systemd watchdog would still restart it).", pymodbus.__version__,
+    )
+
+
+# ---------------------------------------------------------------------------
+# systemd watchdog ping  (added 12 Dec 2026)
+#
+# With "WatchdogSec=" in the service, systemd restarts the gateway if it does
+# not hear "WATCHDOG=1" in time.  We send it after every completed poll cycle,
+# so a gateway that freezes for ANY reason is restarted automatically instead
+# of sitting there for hours.  Without systemd (manual runs) this does nothing.
+# ---------------------------------------------------------------------------
+import socket
+
+
+def sd_notify(message: str) -> None:
+    """Send a status message (e.g. "WATCHDOG=1") to systemd, if it asked for one."""
+    address = os.environ.get("NOTIFY_SOCKET")   # set by systemd when WatchdogSec is on
+    if not address:
+        return
+    if address.startswith("@"):                  # "abstract" socket name
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(address)
+            sock.sendall(message.encode())
+    except OSError as exc:
+        log.debug("sd_notify(%s) failed: %s", message, exc)
+
+
+# ---------------------------------------------------------------------------
 # VFD register maps — hardware specs, defined once here in code.
 #
 # Each entry in "registers" is a tuple:
@@ -1580,6 +1682,9 @@ def run(config: dict):
 
             # A complete cycle resets the consecutive-failure counter.
             _consecutive_failures = 0
+
+            # Tell systemd we are alive (see "systemd watchdog ping" above).
+            sd_notify("WATCHDOG=1")
 
         except Exception:
             _consecutive_failures += 1

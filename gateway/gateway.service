@@ -10,6 +10,11 @@ WorkingDirectory=/home/pi/gateway
 ExecStart=/usr/bin/python3 /home/pi/gateway/gateway_service.py
 Restart=always
 RestartSec=10
+# Restart the gateway if it stops completing poll cycles (added 12 Dec 2026).
+# gateway_service.py sends "WATCHDOG=1" after every cycle (~45 s); 20 minutes
+# leaves room for long backlog uploads.  On the Pi this setting is installed
+# as /etc/systemd/system/gateway.service.d/watchdog.conf.
+WatchdogSec=1200
 StandardOutput=journal
 StandardError=journal
 
